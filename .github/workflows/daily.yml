@@ -1,0 +1,177 @@
+name: Daily GitHub snapshot
+
+on:
+  schedule:
+    - cron: "20 0 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: daily-snapshot
+  cancel-in-progress: false
+
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Fetch GitHub and write daily.json
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const now = new Date();
+            const date = now.toISOString().slice(0, 10);
+            const sleep = ms => new Promise(r => setTimeout(r, ms));
+            const log = msg => core.info(msg);
+
+            function licGroup(id) {
+              if (!id || id === 'NOASSERTION') return '自定义 / 未声明';
+              if (/^(MIT|Apache-2.0|BSD|ISC|Unlicense|CC0-1.0|0BSD|Zlib)/i.test(id)) return '宽松许可';
+              if (/GPL|AGPL|LGPL/i.test(id)) return 'GPL 系';
+              return '自定义 / 未声明';
+            }
+
+            function platforms(topics) {
+              const t = (topics || []).join(' ').toLowerCase();
+              const pf = [];
+              if (/android/.test(t)) pf.push('Android');
+              if (/ios|swiftui|iphone/.test(t)) pf.push('iOS');
+              if (/windows/.test(t)) pf.push('Windows');
+              if (/macos|mac-os/.test(t)) pf.push('macOS');
+              if (/linux/.test(t)) pf.push('Linux');
+              if (/web|frontend|html|javascript|typescript/.test(t)) pf.push('Web');
+              return pf.length ? pf.slice(0, 3) : ['跨平台'];
+            }
+
+            function compact(r, prevStars) {
+              const created = (r.created_at || '').slice(0, 10);
+              const pushed = (r.pushed_at || '').slice(0, 10);
+              const ms = new Date(created).getTime();
+              const ageM = ms && !isNaN(ms) ? Math.max(1, (now - ms) / 2629800000) : 12;
+              const stars = r.stargazers_count || 0;
+              const lic = (r.license && r.license.spdx_id) || 'NOASSERTION';
+              return {
+                n: r.full_name,
+                d: (r.description || '').slice(0, 180),
+                s: stars,
+                f: r.forks_count || 0,
+                l: r.language || 'Other',
+                lic,
+                lg: licGroup(lic),
+                p: pushed,
+                cr: created,
+                u: r.html_url,
+                o: (r.owner && r.owner.login) || String(r.full_name).split('/')[0],
+                t: (r.topics || []).slice(0, 6),
+                pf: platforms(r.topics),
+                v: Math.max(1, Math.round(stars / ageM)),
+                i: r.open_issues_count || 0,
+                delta: prevStars != null ? Math.max(0, stars - prevStars) : null
+              };
+            }
+
+            async function readJson(path) {
+              try {
+                const { data } = await github.rest.repos.getContent({ owner, repo, path });
+                if (Array.isArray(data) || !data.content) return null;
+                return JSON.parse(Buffer.from(data.content, 'base64').toString('utf8'));
+              } catch (e) {
+                if (e.status !== 404) log('read ' + path + ' failed: ' + e.message);
+                return null;
+              }
+            }
+
+            async function putJson(path, value, message) {
+              const content = Buffer.from(JSON.stringify(value)).toString('base64');
+              let sha;
+              try {
+                const { data } = await github.rest.repos.getContent({ owner, repo, path });
+                sha = data.sha;
+              } catch (e) {
+                if (e.status !== 404) throw e;
+              }
+              await github.rest.repos.createOrUpdateFileContents({
+                owner, repo, path, message, content, ...(sha ? { sha } : {})
+              });
+              log('wrote ' + path);
+            }
+
+            // 1. 读取上一份快照，用来算 24h 涨星
+            let prev = null;
+            try {
+              const { data } = await github.rest.repos.getContent({ owner, repo, path: 'data/snapshots' });
+              if (Array.isArray(data)) {
+                const names = data
+                  .filter(f => f.name.endsWith('.json') && f.name.slice(0, 10) < date)
+                  .map(f => f.name)
+                  .sort();
+                if (names.length) {
+                  const last = names[names.length - 1];
+                  prev = await readJson('data/snapshots/' + last);
+                  log('baseline: ' + last);
+                }
+              }
+            } catch (e) {
+              if (e.status !== 404) log('list snapshots failed: ' + e.message);
+            }
+
+            const prevStars = {};
+            if (prev && Array.isArray(prev.repos)) {
+              prev.repos.forEach(r => { if (r && r.n) prevStars[r.n] = r.s; });
+            }
+
+            // 2. 抓 Top 1000（Search API 最多返回 1000 条）
+            const items = [];
+            for (let page = 1; page <= 10; page++) {
+              const { data } = await github.rest.search.repos({
+                q: 'stars:>1000',
+                sort: 'stars',
+                order: 'desc',
+                per_page: 100,
+                page
+              });
+              items.push(...data.items);
+              log('page ' + page + ': ' + data.items.length);
+              if (data.items.length < 100) break;
+              await sleep(1500);
+            }
+
+            const seen = new Set();
+            const repos = [];
+            for (const r of items) {
+              if (!r.full_name || seen.has(r.full_name)) continue;
+              seen.add(r.full_name);
+              repos.push(compact(r, prevStars[r.full_name]));
+            }
+            repos.sort((a, b) => b.s - a.s);
+
+            const top = repos.slice(0, 100);
+            const gainers = repos
+              .filter(r => r.delta != null && r.delta > 0)
+              .sort((a, b) => b.delta - a.delta)
+              .slice(0, 50);
+
+            const freshDays = 45;
+            const fresh = repos
+              .filter(r => r.cr && (now - new Date(r.cr + 'T00:00:00Z')) < freshDays * 86400000)
+              .slice(0, 30);
+
+            const daily = {
+              date,
+              generatedAt: now.toISOString(),
+              baseline: !prev,
+              previous: prev ? prev.date : null,
+              counts: { total: repos.length, gainers: gainers.length, fresh: fresh.length },
+              top,
+              gainers,
+              fresh
+            };
+
+            // 3. 写当日快照（供明天算涨星）和给 App 的 daily.json
+            await putJson('data/snapshots/' + date + '.json', { date, repos }, 'chore: snapshot ' + date);
+            await putJson('docs/daily.json', daily, 'chore: daily ' + date);
